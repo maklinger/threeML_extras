@@ -91,14 +91,16 @@ class SherpaPileupLike(PluginPrototype):
         e_lo_keV: float = 0.5,
         e_hi_keV: float = 7.0,
         stat: str = "wstat",
-        pileup: bool = True
+        do_pileup: bool = True, 
+        jdp_factor: float = 1.0
     ):
         if not _SHERPA_AVAILABLE:
             raise ImportError(
                 "Sherpa is required for SherpaPileupLike. "
                 "Install it with: conda install -c cxc sherpa"
             )
-
+        self.do_pileup = do_pileup
+        self.jdp_factor = jdp_factor
         # ── Assign a unique Sherpa dataset ID ────────────────────────────────
         self._sherpa_id = _next_dataset_id()
         sid = self._sherpa_id
@@ -184,7 +186,7 @@ class SherpaPileupLike(PluginPrototype):
         self._table.ampl.frozen = True
 
         shp.set_source(sid, self._table)
-        if pileup:
+        if do_pileup:
             shp.set_pileup_model(sid, self._jdp)
 
         shp.set_stat(stat)
@@ -232,29 +234,28 @@ class SherpaPileupLike(PluginPrototype):
         d_e   = self._e_hi - self._e_lo
 
         flux = np.zeros(self._n_bins)
-        for i in range(self._like_model.get_number_of_point_sources()):
-            # get_point_source_fluxes with a single array returns
-            # differential flux [photons/cm²/s/keV] at each midpoint
-            flux += self._like_model.get_point_source_fluxes(i, e_mid) * d_e
 
-        self._table.load(e_mid, flux)
+        source_name = getattr(self, "_source_name", None)
+
+        for i in range(self._like_model.get_number_of_point_sources()):
+            src = self._like_model.point_sources[
+                list(self._like_model.point_sources.keys())[i]
+            ]
+            if source_name is None or src.name == source_name:
+                # differential flux [photons/cm²/s/keV] at each midpoint
+                flux += self._like_model.get_point_source_fluxes(i, e_mid) * d_e
+
+
+        # for i in range(self._like_model.get_number_of_point_sources()):
+        #     # get_point_source_fluxes with a single array returns
+        #     flux += self._like_model.get_point_source_fluxes(i, e_mid) * d_e
+
+        if self.do_pileup:
+            flux *= self.jdp_factor
+        # give lower energy bin bound and diff. flux integrated over bin in 1/(keV s cm2)
+        self._table.load(self._e_lo, flux)
         self._jdp.alpha.val = self._alpha_par.value
 
-
-    # from the 3ML experimental SherpaLike
-    # def _sync_model(self) -> None:
-    #     vals = np.zeros(self._n_bins)
-    #     for i in range(self._like_model.get_number_of_point_sources()):
-    #         # get_point_source_fluxes returns differential flux [ph/cm²/s/keV]
-    #         # multiply by bin width to get integrated flux [ph/cm²/s] per bin
-    #         e_mid = 0.5 * (self._e_lo + self._e_hi)
-    #         d_e = self._e_hi - self._e_lo
-    #         vals += self._like_model.get_point_source_fluxes(i, e_mid) * d_e
-
-    #     self._table._TableModel__x = self._e_lo
-    #     self._table._TableModel__y = vals
-    #     self._table.cache_clear()
-    #     self._jdp.alpha.val = self._alpha_par.value
 
     # ── PluginPrototype interface ─────────────────────────────────────────────
 
@@ -365,3 +366,19 @@ class SherpaPileupLike(PluginPrototype):
         """Remove grouping and restore the energy filter."""
         shp.ungroup(self._sherpa_id)
         shp.notice_id(self._sherpa_id, self._e_lo_keV, self._e_hi_keV)
+
+
+    def assign_to_source(self, source_name: str) -> None:
+        """Assign this dataset to a specific source in the likelihood model."""
+        if self._like_model is not None:
+            # validate the source exists
+            sources = [
+                self._like_model.point_sources[s].name
+                for s in self._like_model.point_sources
+            ]
+            if source_name not in sources:
+                raise ValueError(
+                    f"Source '{source_name}' not found in model. "
+                    f"Available sources: {sources}"
+                )
+        self._source_name = source_name
