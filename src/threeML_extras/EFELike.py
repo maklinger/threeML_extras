@@ -48,6 +48,7 @@ class EFELike(XYLike):
     def __init__(self, name, x_keV, y_efe, y_unc, systematic_fraction=0.0):
         self._systematic_fraction = systematic_fraction
         self._x_erg = np.asarray(x_keV) * keV2erg
+        self._y_unc_eff = np.sqrt(y_unc**2 + (systematic_fraction * y_efe)**2)
         super().__init__(name, x=x_keV, y=y_efe, yerr=y_unc)
 
         # XYLike.__init__ sets self._nuisance_parameters = {}
@@ -66,11 +67,11 @@ class EFELike(XYLike):
         )
 
     def get_log_like(self):
-        y_eff = self._y[self._mask]
-        yerr_eff = np.sqrt(self._yerr[self._mask]**2 + (self._systematic_fraction * y_eff)**2)
+        # y_eff = self._y[self._mask]
+        # yerr_eff = np.sqrt(self._yerr[self._mask]**2 + (self._systematic_fraction * y_eff)**2)
         expectation = (self._x_erg * self._x * self._get_total_expectation())[self._mask]
         c = self._nuisance_parameter.value
-        return _chi2_like(c * y_eff, c * yerr_eff, expectation)
+        return _chi2_like(c * self._y[self._mask], c * self._y_unc_eff[self._mask], expectation)
     
     def use_effective_area_correction(self, 
                                       min_value: Union[int, float] = 0.8,
@@ -89,7 +90,8 @@ class EFELike(XYLike):
         self._nuisance_parameter.fix = True
 
     def add2ax_SED_eV_ergscm2(self, ax, color="k", 
-                              plot_effective_area_correction=False, **kwargs):
+                              plot_effective_area_correction=False, 
+                              plot_original_uncertainty=False, **kwargs):
         """Plot using the original df columns directly. 
             plot_effective_area_correction is only rescaling data and uncertainty,
             but not propagating the uncertainties from the eff. area corr.
@@ -97,8 +99,20 @@ class EFELike(XYLike):
         effarcorr = 1
         if plot_effective_area_correction:
             effarcorr = self._nuisance_parameter.value
+        yunc = self._y_unc_eff
+        if plot_original_uncertainty:
+            yunc = self._yerr
         ax.errorbar(
-            self._x * 1e3, effarcorr * self._y, yerr=effarcorr * self._yerr,
+            self._x * 1e3, effarcorr * self._y, yerr=effarcorr * yunc,
             ls="", marker=".", c=color, **kwargs,
+        )
+        return ax
+
+    def add2ax_residuals_eV_sigma(self, ax, **kwargs):
+        expectation = (self._x_erg * self._x * self._get_total_expectation())[self._mask]
+        c = self._nuisance_parameter.value
+        res = (c * self._y[self._mask] - expectation) / (c * self._y_unc_eff[self._mask])
+        ax.errorbar(
+            self._x * 1e3, res, yerr=1, **kwargs
         )
         return ax
