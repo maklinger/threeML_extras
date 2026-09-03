@@ -1,7 +1,9 @@
 import numpy as np
+from scipy.special import factorial
 from numba import njit
 from astromodels.core.parameter import Parameter
 from threeML.plugins.OGIPLike import OGIPLike
+import time
 
 from threeML.io.logging import setup_logger
 log = setup_logger(__name__)
@@ -23,6 +25,9 @@ class OGIPPileupLike(OGIPLike):
         ftime=None,
         fracexpo=None,
         verbose=True,
+        internal_grid_num_points=4096,
+        internal_grid_E_min_keV=0,
+        internal_grid_E_max_keV=15,
     ):
         super().__init__(
             name=name,
@@ -62,6 +67,15 @@ class OGIPPileupLike(OGIPLike):
 
         self._nuisance_parameters[self._alpha_par.name] = self._alpha_par
         self._nuisance_parameters[self._f_par.name]     = self._f_par
+
+
+        self.NUM_POINTS = internal_grid_num_points # 4096 — hard-coded in C
+        self.E_MIN      = internal_grid_E_min_keV
+        self.E_MAX      = internal_grid_E_max_keV # keV — hard-coded in C
+        self.e_int_lo = np.linspace(self.E_MIN, self.E_MAX, self.NUM_POINTS+1)[:-1]   # 4096 uniform bins
+        self.e_int_hi = np.linspace(self.E_MIN, self.E_MAX, self.NUM_POINTS+1)[1:]
+        self.e_int_mid = 0.5 * (self.e_int_lo + self.e_int_hi)
+        self.dE_int = self.e_int_hi - self.e_int_lo               # uniform, ~3.66e-3 keV
 
         self._last_pileup_fractions = None
         self._last_integral_ae      = None
@@ -115,38 +129,102 @@ class OGIPPileupLike(OGIPLike):
 
     def set_model(self, likelihood_model):
         super().set_model(likelihood_model)
-        self._differential_flux, _ = self._get_diff_flux_and_integral(
-            self._like_model,
-            integrate_method=self._model_integrate_method,
-        )
+        # self._differential_flux, _ = self._get_diff_flux_and_integral(
+        #     self._like_model,
+        #     integrate_method=self._model_integrate_method,
+        # )
 
     def _evaluate_model(self, precalc_fluxes=None):
-        if self._differential_flux is None:
-            raise RuntimeError("set_model() has not been called yet.")
+        
+        # self.t = {}
+        
+        # Standard 3ML folding for the unpiled fraction
+        # t0 = time.perf_counter()
+        unpiled_counts_rate = super()._evaluate_model(precalc_fluxes) * (1.0 - self._f_par.value)
+        # self.t['super._evaluate_model'] = time.perf_counter() - t0
 
-        model_flux = eval_model_on_internal_grid(self._differential_flux)
+        # piled part
+        Etrue = (self._response.monte_carlo_energies[1:] + self._response.monte_carlo_energies[:-1]) / 2
+        # t0 = time.perf_counter()
+        diff_flux_Eint = np.zeros_like(self.e_int_mid)
+        source_name = getattr(self, "_source_name", None)
+        for i in range(self._like_model.get_number_of_point_sources()):
+            src = self._like_model.point_sources[
+                list(self._like_model.point_sources.keys())[i]
+            ]
+            if source_name is None or src.name == source_name:
+                # differential flux [photons/cm²/s/keV] at each midpoint
+                # diff_flux_Etrue += self._like_model.get_point_source_fluxes(i, Etrue)
+                diff_flux_Eint += self._like_model.get_point_source_fluxes(i, self.e_int_mid)
+        # self.t['flux_eval'] = time.perf_counter() - t0
+        # on Etrue grid because arf is given on Etrue grid
 
-        piled_counts, pileup_fractions, integral_ae, num_terms = apply_pileup_numpy(
-            model_flux    = model_flux,
-            energ_lo      = self._arf_energ_lo,
-            energ_hi      = self._arf_energ_hi,
-            specresp      = self._specresp,
-            exposure_time = self.exposure,
-            frame_time    = self._ftime,
-            fracexpo      = self._fracexpo,
-            alpha         = self._alpha_par.value,
-            g0            = self._g0,
-            num_regions   = self._n_regions,
-            psf_frac      = self._f_par.value,
-            max_num_terms = self._nterms,
-        )
+        q = self._ftime / self._n_regions * self._f_par.value * diff_flux_Eint * self.dE_int
+        q *= np.exp(np.interp(
+            np.log(self.e_int_mid), np.log(Etrue), np.log(self._response.arf+1e-100), 
+            left=-300, right=-300
+            ))
+            # self.e_int_mid, Etrue, np.log(self._response.arf+1e-100)))
 
-        self._last_pileup_fractions = pileup_fractions
-        self._last_integral_ae      = integral_ae
-        self._last_num_terms        = num_terms
 
-        counts_per_channel = np.dot(self._rmf, piled_counts)
-        return counts_per_channel / self.exposure
+        n = len(q)
+        mu = np.sum(q)
+        self.mu = mu
+        # self.t['q_and_mu'] = time.perf_counter() - t0
+
+        if mu == 0:
+            # no counts
+            dispersed_rate_per_channel = np.zeros_like(unpiled_counts_rate)
+            print(np.sum(q))
+
+        else:
+            
+            # Zero-pad for linear convolution
+            # t0 = time.perf_counter()
+            q_pad = np.zeros(2 * n)
+            q_pad[:n] = q
+            Q_hat = np.fft.rfft(q_pad)                         # (M,)
+            # self.t['fft'] = time.perf_counter() - t0
+
+            # Build matrix of powers: Q_mat[p-1, :] = Q_hat^p
+            # t0 = time.perf_counter()
+            p_idx = np.arange(1, self._nterms + 1)                # (P,)
+            Q_mat = np.cumprod(
+                np.tile(Q_hat[None, :], (self._nterms, 1)), axis=0
+            )                                                   # (P, M)
+
+            # Weights: alpha^(p-1) / p!
+            weights = (self._alpha_par.value ** (p_idx - 1)) / factorial(p_idx)  # (P,)
+            self.pileup_matrix = weights[:, None] * Q_mat
+            Q_sum = (self.pileup_matrix).sum(axis=0)      # (M,)
+            # self.t['cumprod_sum'] = time.perf_counter() - t0
+
+            # Back to real space
+            # t0 = time.perf_counter()
+            piled_counts = np.fft.irfft(Q_sum)[:n]
+            piled_counts = np.maximum(piled_counts, 0.0)
+
+            # Prefactor
+            piled_counts *= np.exp(-mu / self._g0) * self._n_regions #* self.fracexpo # not in eq. A4?
+            self.piled_counts_rate = piled_counts / self._ftime
+            # self.t['ifft_prefactor'] = time.perf_counter() - t0
+
+            # for each E_true bin, sum all E_int bins that fall inside it
+            # np.searchsorted gives the E_true bin index for each E_int midpoint
+            # t0 = time.perf_counter()
+            bin_idx = np.searchsorted(self._response.monte_carlo_energies[1:], self.e_int_mid)  # shape (n_Eint,)
+            bin_idx = np.clip(bin_idx, 0, len(Etrue) - 1)  # clip to valid range
+            piled_etrue = np.bincount(bin_idx, weights=self.piled_counts_rate,
+                                    minlength=len(Etrue))              # shape (n_Etrue,)
+            # self.t['rebin'] = time.perf_counter() - t0
+            
+            # Apply energy dispersion
+            # t0 = time.perf_counter()
+            dispersed_rate_per_channel = np.dot(self._response.rmf, piled_etrue)
+            # self.t['rmf_convolve'] = time.perf_counter() - t0
+            
+        return unpiled_counts_rate + dispersed_rate_per_channel
+
 
     @property
     def alpha(self):
@@ -172,30 +250,6 @@ class OGIPPileupLike(OGIPLike):
     def free_f(self):
         self._f_par.free = True
 
-    def display_pileup_fractions(self):
-        if self._last_pileup_fractions is None:
-            log.warning("No pileup evaluation yet — call get_log_like() first.")
-            return
-        pf, ae, nt = self._last_pileup_fractions, self._last_integral_ae, self._last_num_terms
-        total = pf[1:nt + 1].sum()
-        if total == 0:
-            log.warning("Pileup fraction: 0")
-            return
-        print(f"integral_ae (μ/g0) = {ae:.4f}")
-        print(f"{'term':>5}  {'Poisson prob':>14}  {'fraction':>10}")
-        pn = np.exp(-ae)
-        for i in range(1, nt + 1):
-            pn *= ae / i
-            print(f"{i:>5}  {pn:>14.4e}  {pf[i]/total:>10.4f}")
-        print(f"\n*** pileup fraction: {pf[2:nt+1].sum()/total:.4f}")
-
-    @property
-    def pileup_fraction(self):
-        if self._last_pileup_fractions is None:
-            return None
-        pf, nt = self._last_pileup_fractions, self._last_num_terms
-        total = pf[1:nt + 1].sum()
-        return float(pf[2:nt + 1].sum() / total) if total > 0 else 0.0
 
     def _output(self):
         import pandas as pd
@@ -208,291 +262,8 @@ class OGIPPileupLike(OGIPLike):
             "pileup g0":        self._g0,
             "pileup n_regions": self._n_regions,
         }
-        if self._last_integral_ae is not None:
-            info["pileup integral_ae"] = self._last_integral_ae
-            info["pileup fraction"]    = self.pileup_fraction
         return pd.concat([base, pd.Series(info)])
 
 
 
 
-
-
-
-
-
-
-
-"""
-Pure NumPy translation of Sherpa's pileup.cc (John E. Davis, MIT, 2000).
-
-Key design choices vs. the C original:
-- model is pre-evaluated outside and passed as an array (avoids Numba callback issue)
-- FFT done with np.fft.rfft (equivalent to JDMfftn for real input)
-- rebin_histogram translated directly
-- internal grid is identical: 0–15 keV, NUM_POINTS=4096
-
-Units (matching the C code exactly):
-    specresp      : cm²           (ARF effective area, per MC bin)
-    frame_time    : s             (EXPTIME keyword)
-    exposure_time : s             (total observation exposure)
-    fracexpo      : dimensionless (FRACEXPO from ARF header)
-    model_flux    : ph/cm²/s/keV  (differential photon flux, evaluated on
-                                   the internal 4096-point grid enlo/enhi)
-    returns       : ph/frame      (piled-up counts per detector bin,
-                                   before RMF fold)
-"""
-
-
-NUM_POINTS = 1024 * 4          # 4096 — hard-coded in C
-E_MIN      = 0.0
-E_MAX      = 15.0              # keV — hard-coded in C
-MAX_PROBABILITY_CUTOFF = 0.99999
-
-
-# ── Internal grid ─────────────────────────────────────────────────────────────
-
-def _make_internal_grid():
-    """Build the fixed 4096-point energy grid (0–15 keV)."""
-    de = (E_MAX - E_MIN) / NUM_POINTS          # ~0.003662 keV
-    energies = np.arange(NUM_POINTS) * de
-    energies[0] = 1e-4                         # must be non-zero (C code)
-
-    # bin edges: enlo[i] = energies[i-1], enhi[i] = energies[i]
-    # (matches the C convert_spectrum logic)
-    enhi = energies.copy()
-    enlo = np.empty(NUM_POINTS)
-    enlo[0] = energies[0] / 2.0 if de >= energies[0] else energies[0]
-    enlo[1:] = energies[:-1]
-    enhi[-1] = energies[-1] + de
-
-    return energies, enlo, enhi, de
-
-
-_ENERGIES, _ENLO, _ENHI, _DE = _make_internal_grid()
-_E_MID  = 0.5 * (_ENLO + _ENHI)
-_E_EDGES = np.append(_ENLO, _ENHI[-1])   # shape (4097,) — edges only
-
-
-# ── ARF resampling ────────────────────────────────────────────────────────────
-
-def _build_arf_time(energ_lo, energ_hi, specresp, frame_time, fracexpo):
-    """
-    Resample specresp onto the internal 4096-point grid and multiply by
-    frame_time.  Matches init_kernel() in C.
-
-    Returns arf_time [cm²·s], shape (NUM_POINTS,)
-    """
-    min_e = energ_lo[0]
-    max_e = energ_hi[-1]
-
-    arf_time = np.zeros(NUM_POINTS)
-    for i in range(1, NUM_POINTS):
-        e = _ENERGIES[i]
-        if e < min_e or e >= max_e:
-            continue
-        idx = np.searchsorted(energ_lo, e, side='right') - 1
-        idx = np.clip(idx, 0, len(specresp) - 1)
-        val = specresp[idx] * frame_time
-        arf_time[i] = max(val, 0.0)
-
-    return arf_time
-
-
-# ── Histogram rebinning ───────────────────────────────────────────────────────
-@njit(cache=True)
-def _rebin_histogram(fy, flo, fhi, tlo, thi):
-    """
-    Direct translation of rebin_histogram() from C.
-    Integrates fy(flo,fhi) onto target bins (tlo,thi) by overlap fraction.
-
-    Returns ty, shape (len(tlo),)
-    """
-    nf = len(flo)
-    nt = len(tlo)
-    ty = np.zeros(nt)
-    f = 0
-    for t in range(nt):
-        t0, t1 = tlo[t], thi[t]
-        s = 0.0
-        ff = f
-        while ff < nf:
-            f0, f1 = flo[ff], fhi[ff]
-            if t0 > f1:
-                ff += 1
-                continue
-            if f0 > t1:
-                break
-            max_min = max(t0, f0)
-            min_max = min(t1, f1)
-            if f0 == f1:
-                return None   # division by zero guard (matches C)
-            s += fy[ff] * (min_max - max_min) / (f1 - f0)
-            if f1 > t1:
-                break
-            ff += 1
-        ty[t] = s
-    return ty
-
-
-# ── FFT convolution ───────────────────────────────────────────────────────────
-
-def _fft_convolve(fft_s, s):
-    """
-    Convolve s with the already-FFT'd template fft_s.
-    Matches do_convolution() in C (zero-padded, linear convolution).
-
-    fft_s : rfft of the normalised arf_s_tmp (length NUM_POINTS)
-    s     : current arf_s_tmp (modified in-place, returns left half)
-    """
-    n = len(s)
-    # zero-pad to 2n, take rfft
-    s_padded = np.zeros(2 * n)
-    s_padded[n:] = s
-    S = np.fft.rfft(s_padded)
-    # multiply in frequency domain
-    result = np.fft.irfft(fft_s * S)
-    # return left half (matches C: "return left half of real part")
-    return result[:n]
-
-
-# ── Main pileup kernel ────────────────────────────────────────────────────────
-
-def apply_pileup_numpy(
-    model_flux,          # ph/cm²/s/keV on internal 4096-point grid
-    energ_lo,            # ARF bin lower edges [keV]
-    energ_hi,            # ARF bin upper edges [keV]
-    specresp,            # ARF effective area [cm²]
-    exposure_time,       # total exposure [s]
-    frame_time,          # per-frame time [s]  (EXPTIME keyword)
-    fracexpo,            # fractional exposure (FRACEXPO from ARF)
-    alpha,               # grade-migration parameter
-    g0,                  # grade-zero probability
-    num_regions,         # number of detection cells
-    psf_frac,            # PSF fraction in pileup region
-    max_num_terms=30,    # max pileup order
-):
-    """
-    Pure NumPy implementation of Sherpa's apply_pileup (pileup.cc).
-
-    Parameters
-    ----------
-    model_flux : array, shape (NUM_POINTS,)
-        Differential photon flux [ph/cm²/s/keV] evaluated on the internal
-        4096-point grid (_ENLO, _ENHI).  Caller must evaluate the
-        astromodels source on this grid before calling.
-    energ_lo, energ_hi : arrays
-        ARF energy bin edges [keV].
-    specresp : array
-        ARF effective area [cm²].
-    exposure_time : float  [s]
-    frame_time : float     [s]
-    fracexpo : float       [dimensionless]
-    alpha, g0, num_regions, psf_frac : floats
-    max_num_terms : int
-
-    Returns
-    -------
-    results : array, shape (len(energ_lo),)
-        Piled-up photon counts per detector bin [ph/frame * num_frames],
-        ready to be folded through the RMF.
-    pileup_fractions : array, shape (max_num_terms+1,)
-    integral_ae : float
-    num_terms : int
-    """
-    num_frames = exposure_time / frame_time
-    num_bins   = len(energ_lo)
-
-    # ── 1. Build arf_time on internal grid ────────────────────────────────
-    arf_time = _build_arf_time(energ_lo, energ_hi, specresp, frame_time, fracexpo)
-
-    # ── 2. arf_s = arf_time × model_flux  [ph/keV/frame] ─────────────────
-    # Matches convert_spectrum(): arf_s[i] = arf[i] * s_den[i]
-    arf_s = np.maximum(arf_time * model_flux, 0.0)
-
-    # ── 3. perform_pileup ─────────────────────────────────────────────────
-    pileup_fractions = np.zeros(max_num_terms + 1)
-
-    # scale by psf_frac / (num_regions * fracexpo)
-    scale = psf_frac / num_regions
-    if fracexpo > 0:
-        scale /= fracexpo
-
-    arf_s_scaled = arf_s * scale
-    integ_arf_s  = arf_s_scaled.sum()
-
-    pileup_fractions[0] = 0.0
-    pileup_fractions[1] = integ_arf_s
-
-    if integ_arf_s == 0.0:
-        return np.zeros(num_bins), pileup_fractions, 0.0, 0
-
-    integral_ae = integ_arf_s / g0
-
-    # Normalise to avoid float overflow (corrected at the end)
-    arf_s_norm = arf_s_scaled / integ_arf_s
-
-    # Pre-compute FFT of normalised array (zero-padded to 2*NUM_POINTS)
-    padded = np.zeros(2 * NUM_POINTS)
-    padded[NUM_POINTS:] = arf_s_norm
-    fft_s = np.fft.rfft(padded)
-
-    # Grade-migration coefficients: gfactors[i-2] = alpha^(i-1)
-    alpha = abs(alpha)
-    gfactors = np.array([alpha**(i - 1) for i in range(2, max_num_terms + 1)])
-
-    results       = arf_s_scaled.copy()
-    arf_s_tmp     = arf_s_norm.copy()
-    i_factorial   = 1
-    integ_arf_s_n = integ_arf_s
-    total_prob    = 1.0 + integ_arf_s
-    exp_factor    = np.exp(-integral_ae)
-    num_terms     = max_num_terms
-
-    for i in range(2, max_num_terms + 1):
-        i_factorial   *= i
-        integ_arf_s_n *= integ_arf_s
-        norm_i         = integ_arf_s_n / i_factorial
-        total_prob    += norm_i
-
-        # Convolve arf_s_tmp with fft_s
-        arf_s_tmp = _fft_convolve(fft_s, arf_s_tmp)
-
-        norm_i *= gfactors[i - 2]
-        results += norm_i * arf_s_tmp
-
-        if i <= max_num_terms:
-            pileup_fractions[i] = norm_i
-
-        if total_prob * np.exp(-integ_arf_s) > MAX_PROBABILITY_CUTOFF:
-            num_terms = i
-            break
-
-    # Apply frame/exposure correction (matches C: exp_factor *= num_frames * reg_size * fracexpo)
-    exp_factor *= num_frames * num_regions * fracexpo
-    results    *= exp_factor
-
-    # Add unpiled fraction (photons that miss the pileup region)
-    unpiled_frac = 1.0 - psf_frac
-    if unpiled_frac > 0.0:
-        results += arf_s * unpiled_frac * num_frames
-
-    # ── 4. Rebin from internal grid to detector bins ──────────────────────
-    final = _rebin_histogram(results, _ENLO, _ENHI, energ_lo, energ_hi)
-    if final is None:
-        final = np.zeros(num_bins)
-
-    return final, pileup_fractions, integral_ae, num_terms
-
-
-# ── Convenience: evaluate model on internal grid ──────────────────────────────
-
-def eval_model_on_internal_grid(differential_flux_func):
-    diff_edges = differential_flux_func(_E_EDGES)   # shape (4097,)
-    diff_mid   = differential_flux_func(_E_MID)     # shape (4096,)
-    de         = _ENHI - _ENLO
-    integrated = de / 6.0 * (diff_edges[:-1] + 4.0 * diff_mid + diff_edges[1:])
-    integrated[~np.isfinite(integrated)] = 0.0
-    flux = integrated / de
-    flux[~np.isfinite(flux)] = 0.0
-    return flux
