@@ -23,10 +23,20 @@ class ParameterSampler:
     relevant_params : set of str or None
         Parameter names (keys of free_parameters) to vary.
         All others are frozen at best-fit. None means vary all.
+    datalist : 3ML Datalist 
+    nuisance : dict
+        Contains nuisance parameters to be updated, e.g.:
+        nuisance = {
+            "cons_miri":        "miri",          # dataset keys in datalist
+            "cons_core_21075":  "core_21075",
+            "alpha_core_21075": "core_21075",
+        }
+    best_fit : dict
+        The best fit values, e.g.: ar.get_data_frame()["value"].to_dict()
     """
 
     def __init__(self, working_model, optimized_model, variates, Nprop, cuts=[],
-                 relevant_params=None):
+                 relevant_params=None, datalist=None, nuisance=None, best_fit=None):
         self.working_model   = working_model
         self.optimized_model = optimized_model
         self.Nprop           = Nprop
@@ -74,15 +84,39 @@ class ParameterSampler:
             if par.path in variates
         }
 
+        # ── nuisance parameters living on plugins ─────────────────────────
+        # nuisance = {"cons_core_21075": "core_21075", "alpha_core_21075": "core_21075", ...}
+        self.nuisance = {}
+        for pname, ds in (nuisance or {}).items():
+            if pname in optimized_model.free_parameters:
+                continue                      # already handled via the model
+            try:
+                self.nuisance[pname] = datalist[ds].nuisance_parameters[pname]
+            except KeyError:
+                raise KeyError(f"{pname!r} not in datalist[{ds!r}].nuisance_parameters: "
+                               f"{list(datalist[ds].nuisance_parameters)}")
+
+        self.nuis_best = {p: (best_fit[p] if best_fit is not None else self.nuisance[p].value)
+                          for p in self.nuisance}
+        # same indices as the model parameters, so correlations are preserved
+        self.nuis_rvs = {p: np.asarray(variates[p])[self.idx] for p in self.nuisance}
+        self.reset_nuisance()
+
+
+    def reset_nuisance(self):
+        for p, par in self.nuisance.items():
+            par.value = self.nuis_best[p]
+
     def __iter__(self):
-        """Iterate over samples, yielding (index, working_model) each step."""
+        """Iterate over samples, yielding (index, working_model) each step. Set nuisance parameters."""
         for i in range(self.Nprop):
             for name, par in self.working_model.free_parameters.items():
                 if self.relevant_params is None or name in self.relevant_params:
                     if name in self.rvs:
-                        self.working_model.parameters[par.path].value = \
-                            self.rvs[name][i]
-                # frozen params already at best-fit from __init__
+                        self.working_model.parameters[par.path].value = self.rvs[name][i]
+            for p, par in self.nuisance.items():
+                if self.relevant_params is None or p in self.relevant_params:
+                    par.value = self.nuis_rvs[p][i]
             yield i, self.working_model
 
     def __len__(self):
