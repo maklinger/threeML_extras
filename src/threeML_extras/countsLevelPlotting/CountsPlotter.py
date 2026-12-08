@@ -1051,3 +1051,16 @@ class CountsPlotter:
         axr.grid(alpha=0.3)
 
         return axd, axr
+
+    def add_residuals_to_ax(self, ax, Emin_eV=0, Emax_eV=1e100, color_points="tab:green", color_ULs="k"):
+
+        sig  = self.significance
+        E    = self.rebinned_centers
+        zero = self.get_counts("observed") == 0
+        m    = (E >= Emin_eV) & (E <= Emax_eV)
+        positive = self.significance > 0
+
+        ax.errorbar(E[m & ~zero], sig[m & ~zero], yerr=1, fmt=".", color=color_points, lw=0.7)
+        ax.plot(E[m & zero & positive], sig[m & zero & positive], "v", mfc="none", color=color_ULs, ms=3, alpha=0.3)
+        ax.plot(E[m & zero & ~positive], sig[m & zero & ~positive], "^", mfc="none", color=color_ULs, ms=3, alpha=0.3)
+        return ax
